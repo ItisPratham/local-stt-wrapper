@@ -1,6 +1,6 @@
 # Dictate
 
-Dictation for macOS that lives in the menu bar. Hold Right Option, talk, let go, and the text is typed wherever your cursor is.
+Dictation for macOS that lives in the menu bar. Hold Right Option and talk, and the text is typed wherever your cursor is while you're still speaking.
 
 Speech recognition runs on your Mac with [tinyasr](https://github.com/dkaraush/tinyasr). Dictate has no networking code, so your audio never leaves the machine.
 
@@ -44,18 +44,18 @@ Accessibility lets an app see every key press. Dictate looks at Right Option, an
 
 ## Use
 
-Hold Right Option (⌥) for as long as you're talking. You can also left-click the icon to start and click again to stop, which is easier for long dictation. Right-click it to quit.
+Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go. You can also left-click the icon to start and click again to stop, which is easier for long dictation. Right-click it to quit.
 
 | Icon | Meaning |
 | --- | --- |
 | 🎙 | Ready |
 | 🔴 | Recording |
-| ⏳ | Transcribing |
+| ⏳ | Finishing the last words |
 | 🔒 | Accessibility is off, so the key doesn't work |
 | 📋 | Not allowed to type, so the text is on the clipboard |
 | ⚠️ | Couldn't open the microphone |
 
-A press shorter than 0.3 seconds is ignored. If you press another key while holding Right Option, the recording is thrown away, so typing special characters still works.
+A press shorter than 0.3 seconds is ignored. If you press another key while holding Right Option, dictation stops, so typing special characters still works. Anything already typed stays.
 
 To start Dictate at login, add it in System Settings > General > Login Items.
 
@@ -69,9 +69,10 @@ Both are constants at the top of [src/main.rs](src/main.rs). Run `./bundle.sh` a
 
 ## Known limits
 
-- Text appears after you let go, not while you speak.
+- Dictate never goes back to correct a word it has typed, because deleting could eat your own text if the cursor had moved. It waits until two more words have been heard before typing one, and in my tests that was as accurate as waiting for the whole recording.
+- Text follows the cursor. If you click somewhere else while talking, the rest is typed there.
 - Spoken times can come out wrong. In testing, "half past seven" was typed as "1:30".
-- Nothing stops a recording you started by clicking and forgot about. It uses about 11 MB of memory a minute.
+- Nothing stops a recording you started by clicking and forgot about. It will type whatever it hears.
 - It never types line breaks, because Enter sends the message in most chat apps.
 
 ## If it doesn't work
@@ -86,11 +87,13 @@ Both are constants at the top of [src/main.rs](src/main.rs). Run `./bundle.sh` a
 cargo test --release
 ```
 
-The test has the macOS `say` command speak a sentence, then checks that it's transcribed correctly and that silence produces no text. It doesn't cover the key or typing into other apps.
+The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind. They don't cover the key or typing into other apps.
 
 ## How it works
 
-One thread watches the key and sends messages to the main thread, which owns the menu bar icon and the microphone. The microphone is only open while you record. When you stop, a worker thread resamples the audio to 16 kHz, transcribes it and sends the text as keyboard events, so your clipboard is left alone unless typing isn't allowed.
+One thread watches the key and tells the main thread, which owns the menu bar icon and opens the microphone only while you record. The audio goes to a third thread, which resamples it to 16 kHz and feeds it to tinyasr's live mode.
+
+tinyasr reports its best guess at the current sentence about three times a second, and the newest words often change. `Typist` in `main.rs` types a word once it has come back the same twice and has two more after it, or once tinyasr marks the sentence as final. Text goes out as keyboard events, so your clipboard is left alone unless typing isn't allowed.
 
 ## License
 
