@@ -8,11 +8,12 @@ It's one Rust file. The app is about 40 MB, almost all of it the speech model, a
 
 ## Build
 
-You need Rust 1.92 or newer and the Xcode command line tools. I've only run it on an Apple Silicon Mac (M1, macOS 27).
+You need Rust 1.92 or newer and the Xcode command line tools. This repo uses SHA-256 commit hashes, so very old versions of Git (before 2.29) can't clone it. I've only run it on an Apple Silicon Mac (M1, macOS 27).
 
-Dictate expects tinyasr in a folder next to it. The full tinyasr repo is about 2 GB because it holds models for 75 languages, so this fetches only the two files Dictate uses. Run it from the folder that contains `dictate/`:
+Dictate expects tinyasr in a folder next to it. The full tinyasr repo is about 2 GB because it holds models for 75 languages, so this fetches only the two files Dictate uses:
 
 ```bash
+git clone https://github.com/ItisPratham/local-stt-wrapper.git dictate
 git clone --depth 1 --filter=blob:none --no-checkout https://github.com/dkaraush/tinyasr.git
 cd tinyasr
 git sparse-checkout set --no-cone '/*' '!/models/' '!/benchmark.*' '/models/en-ru-uk.tzf.gz' '/models/silero_vad.onnx.gz'
@@ -93,4 +94,4 @@ One thread watches the key and sends messages to the main thread, which owns the
 
 ## License
 
-tinyasr and its models are under the Apache License 2.0. The speech detector is [Silero VAD](https://github.com/snakers4/silero-vad) (MIT). Dictate itself doesn't have a license yet.
+Dictate is under the [MIT License](LICENSE). tinyasr and its models are under the Apache License 2.0, and the speech detector is [Silero VAD](https://github.com/snakers4/silero-vad) (MIT).
