@@ -2,15 +2,15 @@
 
 Dictation for macOS that lives in the menu bar. Hold Right Option and talk, and the text is typed wherever your cursor is while you're still speaking.
 
-Speech recognition runs on your Mac with [tinyasr](https://github.com/dkaraush/tinyasr). Dictate has no networking code, so your audio never leaves the machine.
+Speech recognition runs on your Mac with [tinyasr](https://github.com/dkaraush/tinyasr), so your audio never leaves the machine. English, Russian and Ukrainian come with the app, and you can add 70 more languages from its menu. Those downloads are the only time Dictate goes online.
 
-It's one Rust file. The app is about 40 MB, almost all of it the speech model, and uses around 70 MB of memory when idle.
+The app is about 40 MB, almost all of it the speech model, and uses around 70 MB of memory when idle.
 
 ## Build
 
 You need Rust 1.92 or newer and the Xcode command line tools. This repo uses SHA-256 commit hashes, so very old versions of Git (before 2.29) can't clone it. I've only run it on an Apple Silicon Mac (M1, macOS 27).
 
-Dictate expects tinyasr in a folder next to it. The full tinyasr repo is about 2 GB because it holds models for 75 languages, so this fetches only the two files Dictate uses:
+Dictate expects tinyasr in a folder next to it. The full tinyasr repo is about 2 GB because it holds models for 75 languages, so this fetches only the two files that go into the app:
 
 ```bash
 git clone https://github.com/ItisPratham/local-stt-wrapper.git dictate
@@ -37,48 +37,59 @@ This was built against tinyasr commit `c2e03f2`. If a later version breaks the b
 
 macOS asks for two, and Dictate needs both:
 
-- Accessibility, to notice the key and type the text. The icon shows 🔒 until you turn Dictate on in System Settings > Privacy & Security > Accessibility.
+- Accessibility, to notice the key and type the text. The icon is a crossed-out microphone until you turn Dictate on in System Settings > Privacy & Security > Accessibility.
 - Microphone, the first time you record. That first recording may come out empty.
 
 Accessibility lets an app see every key press. Dictate looks at Right Option, and at whether some other key went down while you were holding it. It doesn't store or log any of them.
 
 ## Use
 
-Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go. You can also left-click the icon to start and click again to stop, which is easier for long dictation. Right-click it to quit.
+Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go. For long dictation, choose Dictate Hands-Free in the menu and click the icon when you're done.
+
+Click the icon for the menu. Its first line always says what's going on.
 
 | Icon | Meaning |
 | --- | --- |
-| 🎙 | Ready |
-| 🔴 | Recording |
-| ⏳ | Finishing the last words |
-| 🔒 | Accessibility is off, so the key doesn't work |
-| 📋 | Not allowed to type, so the text is on the clipboard |
-| ⚠️ | Couldn't open the microphone |
+| Microphone | Ready |
+| Red microphone | Recording |
+| Crossed-out microphone | Accessibility is off, so the key doesn't work and text goes to the clipboard |
+| Arrow | Downloading a language |
+| Warning triangle | Something went wrong, and the first line of the menu says what |
 
 A press shorter than 0.3 seconds is ignored. If you press another key while holding Right Option, dictation stops, so typing special characters still works. Anything already typed stays.
 
-To start Dictate at login, add it in System Settings > General > Login Items.
+To start Dictate when you log in, turn on Open at Login in the menu.
 
-## Change the key or language
+## Languages
 
-Both are constants at the top of [src/main.rs](src/main.rs). Run `./bundle.sh` again after editing, then quit and reopen the app.
+Pick one under Language in the menu. To get a new one, open Add a Language there. Each download is 31 to 40 MB and often brings a few related languages with it: Hindi, for example, comes with Marathi and Urdu. Dictate switches to the new language when it's ready, and you can keep dictating in the old one until then.
 
-`KEY` has to be a modifier key. For anything other than an Option key, also change the `CGEventFlagAlternate` check in `watch_key`. I'd avoid Control: pressing it twice can open Apple's own Dictation, which is how the first version of this went wrong.
+The files come from tinyasr's GitHub, from a fixed version, and Dictate throws away anything that doesn't match the SHA-256 it expects. They're kept in `~/Library/Application Support/Dictate`. Delete one there to remove it.
 
-`LANG` can be `en`, `ru` or `uk` with the included model. For other languages, get the right model from tinyasr's `models/` folder, then change `LANG` and `MODEL` in `main.rs` and the file name in `bundle.sh`.
+## Names and words
+
+Names and jargon are where speech recognition slips most. Choose Names and Words in the menu and list yours, one per line. In tests with six synthetic voices, listing them took names spelled correctly from 17 of 36 to 33 of 36.
+
+## Change the key
+
+The key is `KEY` at the top of [src/main.rs](src/main.rs). Run `./bundle.sh` again after editing, then quit and reopen the app.
+
+It has to be a modifier key. For anything other than an Option key, also change the `CGEventFlagAlternate` check in `watch_key`. I'd avoid Control: pressing it twice can open Apple's own Dictation, which is how the first version of this went wrong.
 
 ## Known limits
 
 - Dictate never goes back to correct a word it has typed, because deleting could eat your own text if the cursor had moved. It waits until two more words have been heard before typing one, and in my tests that was as accurate as waiting for the whole recording.
 - Text follows the cursor. If you click somewhere else while talking, the rest is typed there.
 - Spoken times can come out wrong. In testing, "half past seven" was typed as "1:30".
-- Nothing stops a recording you started by clicking and forgot about. It will type whatever it hears.
+- Nothing stops a hands-free recording you forgot about. It will type whatever it hears.
+- Japanese and Thai arrive a phrase at a time, because they don't put spaces between words. In my tests the Japanese model also dropped the first sentence of some recordings.
+- You have to pick the language yourself. Dictate doesn't detect it.
 - It never types line breaks, because Enter sends the message in most chat apps.
 
 ## If it doesn't work
 
-- The icon stays 🔒 with Accessibility on: turn Dictate off and on again in that list.
-- The icon doesn't turn 🔴 on a Logitech multi-device keyboard such as the K380: it may be in Windows mode. Hold fn+O for three seconds to switch to the Mac layout.
+- The microphone stays crossed out with Accessibility on: turn Dictate off and on again in that list.
+- The icon doesn't turn red on a Logitech multi-device keyboard such as the K380: it may be in Windows mode. Hold fn+O for three seconds to switch to the Mac layout.
 - A prompt about sending your voice to Apple comes from Apple's Dictation, not this app. You can turn its shortcut off in System Settings > Keyboard > Dictation.
 
 ## Test
@@ -87,13 +98,15 @@ Both are constants at the top of [src/main.rs](src/main.rs). Run `./bundle.sh` a
 cargo test --release
 ```
 
-The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind. They don't cover the key or typing into other apps.
+The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu or typing into other apps.
 
 ## How it works
 
 One thread watches the key and tells the main thread, which owns the menu bar icon and opens the microphone only while you record. The audio goes to a third thread, which resamples it to 16 kHz and feeds it to tinyasr's live mode.
 
-tinyasr reports its best guess at the current sentence about three times a second, and the newest words often change. `Typist` in `main.rs` types a word once it has come back the same twice and has two more after it, or once tinyasr marks the sentence as final. Text goes out as keyboard events, so your clipboard is left alone unless typing isn't allowed.
+tinyasr reports its best guess at the current sentence about three times a second, and the newest words often change. `Typist` in `main.rs` types a word once it has come back the same twice and has two more after it, or once tinyasr marks the sentence as final. When a second look adds or drops a word, it finds its place again by lining up the words on both sides. Text goes out as keyboard events, so your clipboard is left alone unless typing isn't allowed.
+
+The languages, their files and checksums are in `src/languages.rs`. They match tinyasr commit `c2e03f2`, so languages added there later need a new entry here.
 
 ## License
 

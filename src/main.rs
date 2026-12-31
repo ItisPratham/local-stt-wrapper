@@ -1,29 +1,30 @@
-//! Menu bar dictation: hold Right Option and talk. Clicking the icon starts and stops too.
-//! The text is typed wherever the cursor is, as you speak. Everything runs on this Mac.
-use std::{cell::Cell, io::Write, path::PathBuf, process::{Command, Stdio}, sync::mpsc, thread, time::{Duration, Instant}};
+//! Menu bar dictation: hold Right Option and talk. The text is typed wherever the cursor is, as you speak.
+//! Everything runs on this Mac.
+mod languages;
+
+use std::{cell::Cell, fs, io::{self, Write}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, mpsc}, thread, time::{Duration, Instant}};
 
 use core_foundation::{base::TCFType, boolean::CFBoolean, dictionary::{CFDictionary, CFDictionaryRef}, runloop::CFRunLoop, string::CFString};
 use core_graphics::{event::{CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult, EventField, KeyCode}, event_source::{CGEventSource, CGEventSourceStateID}};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use languages::Language;
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{NSColor, NSImage, NSImageSymbolConfiguration, NSSquareStatusItemLength};
+use objc2_foundation::{NSArray, NSString, NSUserDefaults, ns_string};
+use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use tao::{event::{Event, StartCause}, event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy}, platform::macos::{ActivationPolicy, EventLoopExtMacOS}};
-use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::{Menu, MenuItem, PredefinedMenuItem}};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu}};
 
 /// Held to talk. A modifier key, so it types nothing itself (Control is out: twice opens Apple's own Dictation).
 const KEY: i64 = KeyCode::RIGHT_OPTION as i64;
-const LANG: &str = "en"; // the model also has "ru" and "uk"
-const MODEL: &str = "en-ru-uk.tzf";
 /// A shorter press is a slip, not dictation.
 const HOLD: Duration = Duration::from_millis(300);
 /// The newest words are still guesses ("to next" becomes "to next Tuesday"): this many wait for more speech. Text
 /// then runs about 0.7 s behind; waiting for more words took longer and was no more accurate.
 const GUESSES: usize = 2;
-
-const IDLE: &str = "🎙";
-const LOCKED: &str = "🔒"; // Accessibility is off: no key, no typing
-const RECORDING: &str = "🔴";
-const BUSY: &str = "⏳";
-const ON_CLIPBOARD: &str = "📋"; // not allowed to type yet, so the text was copied instead
-const NO_MIC: &str = "⚠️";
+/// How strongly the user's own words are favored. In tests tinyasr's default, 1.3, still missed a third of them; 2 got
+/// 33 of 36, and none were heard where they weren't said.
+const PULL: f32 = 2.0;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -36,12 +37,16 @@ fn may_type(ask: bool) -> bool {
     unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) }
 }
 
-/// What the other threads tell the main one.
+/// What the other threads, the icon and the menu tell the app.
 enum Msg {
     Key(bool), // down?
     OtherKey,  // pressed while KEY was down: a shortcut or a special character, not dictation
-    Click,
-    Show(&'static str),
+    Icon,      // clicked
+    Menu(String),
+    Permission, // to type, given or taken away
+    Problem(String),
+    Progress(u64), // of a download, in percent
+    Downloaded(Result<(), String>),
 }
 
 /// Watches KEY from its own thread, from when the user allows it on.
@@ -68,9 +73,10 @@ fn watch_key(to: EventLoopProxy<Msg>) {
             // not ListenOnly: that needs a second permission, Input Monitoring
             CGEventTap::with_enabled(CGEventTapLocation::Session, CGEventTapPlacement::HeadInsertEventTap, CGEventTapOptions::Default,
                 vec![CGEventType::FlagsChanged, CGEventType::KeyDown], seen, || {
-                    to.send_event(Msg::Show(IDLE)).ok();
+                    to.send_event(Msg::Permission).ok();
                     CFRunLoop::run_current();
                 }).ok();
+            to.send_event(Msg::Permission).ok();
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -78,7 +84,7 @@ fn watch_key(to: EventLoopProxy<Msg>) {
 
 /// What the thread that recognizes and types is told.
 enum Job {
-    Start(u32), // sample rate
+    Start(u32, Language), // sample rate
     Audio(Vec<f32>),
     Finish,
     Cancel,
@@ -92,11 +98,11 @@ struct Recording {
 }
 
 impl Recording {
-    fn start(by_key: bool, jobs: mpsc::Sender<Job>) -> Result<Recording, Box<dyn std::error::Error>> {
-        let mic = cpal::default_host().default_input_device().ok_or("no microphone")?;
+    fn start(by_key: bool, language: Language, jobs: mpsc::Sender<Job>) -> Result<Recording, Box<dyn std::error::Error>> {
+        let mic = cpal::default_host().default_input_device().ok_or("none found")?;
         let config = mic.default_input_config()?.config();
         let channels = config.channels as usize;
-        jobs.send(Job::Start(config.sample_rate))?;
+        jobs.send(Job::Start(config.sample_rate, language))?;
         let stream = mic.build_input_stream(
             config,
             move |data: &[f32], _: &_| drop(jobs.send(Job::Audio(data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect()))),
@@ -114,12 +120,17 @@ struct Dictation<'m> {
     rate: u32,
     raw: Vec<f32>, // not resampled yet, after one block that was (the filter looks both ways)
     typist: Typist,
+    spaced: bool, // the language puts spaces between words
 }
 
 impl Dictation<'_> {
-    fn new(models: &tinyasr::Models, rate: u32) -> Dictation<'_> {
-        let session = tinyasr::Session::new(models, LANG, Default::default()).expect("language");
-        Dictation { session, rate, raw: vec![0.0; rate as usize / 25], typist: Typist::default() }
+    /// `words`: the user's own, one per line; lines starting with # are notes.
+    fn new<'m>(models: &'m tinyasr::Models, language: &str, rate: u32, words: &str) -> Dictation<'m> {
+        let mut session = tinyasr::Session::new(models, language, Default::default()).expect("the model has the language");
+        let words: Vec<&str> = words.lines().map(str::trim).filter(|w| !w.is_empty() && !w.starts_with('#')).collect();
+        session.set_context_phrases(&words, PULL);
+        let spaced = !["zh", "yue", "ja"].contains(&language.split('-').next().unwrap());
+        Dictation { session, rate, raw: vec![0.0; rate as usize / 25], typist: Typist::default(), spaced }
     }
 
     fn hear(&mut self, pcm: &[f32]) -> String {
@@ -140,7 +151,9 @@ impl Dictation<'_> {
     fn finish(mut self) -> String {
         let mut text = self.hear(&vec![0.0; self.rate as usize / 25 * 2]);
         text += &self.typist.take(self.session.finish());
-        if self.typist.at > 0 {
+        // tinyasr's mark for a sentence that was cut off; letting go of the key soon after a word is enough for it
+        text.truncate(text.trim_end_matches("...").len());
+        if self.spaced && !self.typist.typed.is_empty() {
             text.push(' ');
         }
         text
@@ -160,52 +173,68 @@ struct Typist {
 impl Typist {
     fn take(&mut self, events: Vec<tinyasr::Event>) -> String {
         let mut text = String::new();
+        if events.is_empty() {
+            return text;
+        }
+        let waiting: Vec<String> = self.words.iter().skip(self.at).map(|w| plain(&w.text)).collect();
+        // all events first: a sentence that has become final comes with what follows it, and only both have the place
+        let mut ready = self.done;
         for e in events {
-            let ready = match e {
+            match e {
                 tinyasr::Event::Commit(new) => {
                     self.words.truncate(self.done);
                     self.words.extend(new);
                     self.done = self.words.len();
-                    self.done
+                    ready = self.done;
                 }
                 tinyasr::Event::Partial { open, .. } => {
                     // heard the same twice in a row, and not among the newest
                     let same = open.iter().zip(&self.words[self.done..]).take_while(|(a, b)| a.text == b.text).count();
-                    let sure = same.min(open.len().saturating_sub(GUESSES));
+                    ready = self.done + same.min(open.len().saturating_sub(GUESSES));
                     self.words.truncate(self.done);
                     self.words.extend(open);
-                    self.done + sure
                 }
-                _ => continue,
-            };
-            self.at = self.place();
-            while self.at < ready {
-                let w = &self.words[self.at];
-                if !w.join && !self.typed.is_empty() {
-                    text.push(' ');
-                }
-                text += &w.text;
-                self.typed.push(plain(&w.text));
-                self.at += 1;
+                _ => {}
             }
+        }
+        self.at = self.place(&waiting);
+        while self.at < ready {
+            let w = &self.words[self.at];
+            if !w.join && !self.typed.is_empty() {
+                text.push(' ');
+            }
+            text += &w.text;
+            self.typed.push(plain(&w.text));
+            self.at += 1;
         }
         text
     }
 
-    /// Where the last words typed are in `words` now. A second look can drop or add a word before them ("Okay, so" to
-    /// "So"); going by the count would then skip a word or type one twice.
-    fn place(&self) -> usize {
-        for n in [3, 2] {
-            let Some(last) = self.typed.len().checked_sub(n).map(|i| &self.typed[i..]) else { continue };
-            for off in [0, -1, 1, -2, 2, -3, 3] {
-                let Some(end) = self.at.checked_add_signed(off) else { continue };
-                if end >= n && self.words.get(end - n..end).is_some_and(|w| w.iter().zip(last).all(|(w, t)| plain(&w.text) == *t)) {
-                    return end;
-                }
-            }
-        }
-        self.at
+    /// Where to go on in `words`, now that they have changed. A second look can add, drop or change words around the
+    /// place ("find option" to "find an option"); going by the count would then skip a word or type one twice. So it
+    /// is where the words typed, before it, and the ones that were waiting, after it, fit with the fewest changes.
+    fn place(&self, waiting: &[String]) -> usize {
+        const SPAN: usize = 12; // words looked at on each side
+        let from = self.at.min(self.words.len()).saturating_sub(SPAN + 4);
+        let near: Vec<String> = self.words[from..].iter().take(2 * (SPAN + 4)).map(|w| plain(&w.text)).collect();
+        let before = changes(self.typed.iter().skip(self.typed.len().saturating_sub(SPAN)), near.iter());
+        let after = changes(waiting.iter().take(SPAN).rev(), near.iter().rev());
+        from + (0..=near.len()).min_by_key(|&i| before[i] + after[near.len() - i]).unwrap()
     }
+}
+
+/// The fewest words to add, drop or change to make `words` a stretch of `text`, for every place the stretch can end.
+fn changes<'a>(words: impl Iterator<Item = &'a String>, text: impl Iterator<Item = &'a String> + Clone) -> Vec<usize> {
+    let mut row = vec![0; text.clone().count() + 1];
+    for w in words {
+        let mut diagonal = row[0];
+        row[0] += 1;
+        for (i, t) in text.clone().enumerate() {
+            let best = (diagonal + (w != t) as usize).min(row[i] + 1).min(row[i + 1] + 1);
+            diagonal = std::mem::replace(&mut row[i + 1], best);
+        }
+    }
+    row
 }
 
 /// Letters and digits only, to compare words.
@@ -213,18 +242,52 @@ fn plain(word: &str) -> String {
     word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Inside Dictate.app, or the tinyasr folder when run with cargo.
-fn models_dir() -> PathBuf {
-    let bundled = std::env::current_exe().unwrap().parent().unwrap().join("../Resources");
-    if bundled.join(MODEL).exists() { bundled } else { PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../tinyasr/models")) }
+/// The thread that recognizes and types.
+fn recognize(queue: mpsc::Receiver<Job>, to: EventLoopProxy<Msg>, mut language: Language) {
+    let mut next = None;
+    loop {
+        let models = load(language);
+        let mut dictation = None;
+        let mut text = String::new(); // to type
+        loop {
+            let Some(job) = next.take().or_else(|| queue.recv().ok()) else { return };
+            let finished = matches!(job, Job::Finish);
+            match job {
+                // another model first; what is said meanwhile waits in the queue
+                Job::Start(_, l) if l.code != language.code => {
+                    language = l;
+                    next = Some(job);
+                    break;
+                }
+                Job::Start(rate, _) => match &models {
+                    Ok(m) => dictation = Some(Dictation::new(m, language.code, rate, &fs::read_to_string(words_file()).unwrap_or_default())),
+                    Err(e) => drop(to.send_event(Msg::Problem(format!("Couldn't load {}: {e}", language.name)))),
+                },
+                Job::Audio(pcm) => if let Some(d) = &mut dictation { text += &d.hear(&pcm) },
+                Job::Finish => if let Some(d) = dictation.take() { text += &d.finish() },
+                Job::Cancel => { dictation = None; text.clear() }
+            }
+            if text.is_empty() {
+                continue;
+            }
+            if may_type(false) {
+                type_text(&text);
+                text.clear();
+            } else if finished {
+                copy(&text).ok();
+                text.clear();
+                open_accessibility().ok(); // the switch that fixes this
+                to.send_event(Msg::Problem("Text copied. To type it, turn on Dictate in Accessibility…".into())).ok();
+            }
+        }
+    }
 }
 
-fn load_models() -> tinyasr::Models {
-    let dir = models_dir();
-    let mut m = tinyasr::Models::load_file(dir.join(MODEL), dir.join("silero_vad.onnx")).expect("models");
+fn load(language: Language) -> Result<tinyasr::Models, &'static str> {
+    let mut m = tinyasr::Models::load_file(language.model.path().ok_or("its file is gone")?, languages::bundled("silero_vad.onnx"))?;
     m.set_threads(4);
     // no paragraph model on purpose: a typed line break would send the message in most chat apps
-    m
+    Ok(m)
 }
 
 /// Types as keyboard events, so the clipboard is left alone.
@@ -243,10 +306,217 @@ fn type_text(text: &str) {
 }
 
 /// Puts the text on the clipboard, for when typing isn't allowed.
-fn copy(text: &str) -> std::io::Result<()> {
+fn copy(text: &str) -> io::Result<()> {
     let mut p = Command::new("pbcopy").env("LC_CTYPE", "UTF-8").stdin(Stdio::piped()).spawn()?;
     p.stdin.take().unwrap().write_all(text.as_bytes())?;
     p.wait().map(drop)
+}
+
+fn open_accessibility() -> io::Result<()> {
+    Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").status().map(drop)
+}
+
+fn words_file() -> PathBuf {
+    languages::support_dir().join("words.txt")
+}
+
+fn open_words() -> io::Result<()> {
+    if !words_file().exists() {
+        fs::create_dir_all(languages::support_dir())?;
+        fs::write(words_file(), "# Names and words Dictate should know, one per line, spelled the way you want them typed.\n# Save this file and the next dictation uses it. The first 64 count.\n\nGitHub\n")?;
+    }
+    Command::new("open").arg("-t").arg(words_file()).status().map(drop)
+}
+
+fn opens_at_login() -> bool {
+    unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
+}
+
+fn open_at_login(on: bool) -> Result<(), String> {
+    let app = unsafe { SMAppService::mainAppService() };
+    let result = unsafe { if on { app.registerAndReturnError() } else { app.unregisterAndReturnError() } };
+    result.map_err(|e| e.localizedDescription().to_string())
+}
+
+/// The language used last, if its model is still there; otherwise the first, which comes with the app.
+fn last_language() -> Language {
+    let code = NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("language")).map(|c| c.to_string());
+    languages::all().find(|l| Some(l.code) == code.as_deref() && l.model.path().is_some()).unwrap_or_else(|| languages::all().next().unwrap())
+}
+
+/// The languages on this Mac, then the others to download.
+fn language_menu(current: Language, downloading: bool) -> Submenu {
+    let menu = Submenu::new(format!("Language: {}", current.name), true);
+    let (mut here, mut others): (Vec<_>, Vec<_>) = languages::all().partition(|l| l.model.path().is_some());
+    here.sort_by_key(|l| l.name);
+    for l in here {
+        menu.append(&CheckMenuItem::with_id(l.code, l.name, true, l.code == current.code, None)).ok();
+    }
+    let more = Submenu::new(if downloading { "Downloading…" } else { "Add a Language" }, !downloading);
+    // a file has all the ways of writing its languages: one entry gets them all
+    let plain = |l: &Language| l.name.split(" (").next().unwrap();
+    others.sort_by_key(plain);
+    others.dedup_by_key(|l| plain(l));
+    for l in others {
+        more.append(&MenuItem::with_id(l.code, format!("{} ({} MB)", plain(&l), l.model.megabytes()), true, None)).ok();
+    }
+    menu.append_items(&[&PredefinedMenuItem::separator(), &more]).ok();
+    menu
+}
+
+/// One of the system's own symbols. They follow the light or dark menu bar by themselves; red is for recording.
+fn symbol(name: &str, says: &str, red: bool) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), Some(&NSString::from_str(says)))?;
+    if !red {
+        return Some(image);
+    }
+    image.imageWithSymbolConfiguration(&NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_retained_slice(&[NSColor::systemRedColor()])))
+}
+
+/// The menu bar icon with its menu, and what is going on.
+struct App {
+    to: EventLoopProxy<Msg>,
+    jobs: mpsc::Sender<Job>,
+    tray: TrayIcon,
+    menu: Menu,
+    status: MenuItem,
+    hands_free: MenuItem,
+    languages: Submenu,
+    login: CheckMenuItem,
+    language: Language,
+    recording: Option<Recording>,
+    download: Option<(Language, u64)>, // percent
+    problem: Option<String>,           // until the next dictation
+}
+
+impl App {
+    fn new(to: EventLoopProxy<Msg>, jobs: mpsc::Sender<Job>, language: Language) -> App {
+        let menu = Menu::new();
+        let status = MenuItem::with_id("status", "", false, None);
+        let hands_free = MenuItem::with_id("hands-free", "", true, None);
+        let languages = language_menu(language, false);
+        let login = CheckMenuItem::with_id("login", "Open at Login", true, opens_at_login(), None);
+        menu.append_items(&[
+            &status,
+            &hands_free,
+            &PredefinedMenuItem::separator(),
+            &languages, // LANGUAGES_AT
+            &MenuItem::with_id("words", "Names and Words…", true, None),
+            &PredefinedMenuItem::separator(),
+            &login,
+            &PredefinedMenuItem::quit(Some("Quit Dictate")),
+        ]).expect("menu");
+        let tray = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).build().expect("menu bar icon");
+        if let Some(item) = tray.ns_status_item() {
+            item.setLength(NSSquareStatusItemLength); // or the icons beside it would move with every change
+        }
+        let app = App { to, jobs, tray, menu, status, hands_free, languages, login, language, recording: None, download: None, problem: None };
+        app.show();
+        app
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        let by_key = self.recording.as_ref().is_some_and(|r| r.by_key);
+        match msg {
+            Msg::Key(true) if self.recording.is_none() => self.start(true),
+            Msg::Key(false) if by_key => self.stop(self.recording.as_ref().unwrap().since.elapsed() >= HOLD),
+            Msg::OtherKey if by_key => self.stop(false),
+            Msg::Icon if self.recording.is_some() && !by_key => self.stop(true),
+            Msg::Menu(id) => self.problem = self.choose(&id).err(),
+            Msg::Problem(p) => self.problem = Some(p),
+            Msg::Progress(percent) => if let Some(d) = &mut self.download { d.1 = percent },
+            Msg::Downloaded(result) => if let Some((language, _)) = self.download.take() {
+                match result {
+                    Ok(()) => self.speak(language),
+                    Err(e) => self.problem = Some(format!("Couldn't download {}: {e}", language.name)),
+                }
+                self.list_languages();
+            },
+            _ => {}
+        }
+        self.show();
+    }
+
+    fn start(&mut self, by_key: bool) {
+        self.problem = None;
+        match Recording::start(by_key, self.language, self.jobs.clone()) {
+            Ok(r) => self.recording = Some(r),
+            Err(e) => self.problem = Some(format!("Couldn't open the microphone: {e}")),
+        }
+    }
+
+    fn stop(&mut self, keep: bool) {
+        self.recording = None; // first, so that all of its audio is in the queue
+        self.jobs.send(if keep { Job::Finish } else { Job::Cancel }).ok();
+    }
+
+    /// Does what the menu item with this id says.
+    fn choose(&mut self, id: &str) -> Result<(), String> {
+        match id {
+            "status" => open_accessibility().map_err(|e| e.to_string())?,
+            "hands-free" if self.recording.is_some() => self.stop(true),
+            "hands-free" => {
+                self.start(false);
+                return self.problem.take().map_or(Ok(()), Err);
+            }
+            "words" => open_words().map_err(|e| format!("Couldn't open the list: {e}"))?,
+            "login" => {
+                let result = open_at_login(!opens_at_login());
+                self.login.set_checked(opens_at_login());
+                result.map_err(|e| format!("Couldn't change it: {e}"))?;
+            }
+            code => if let Some(language) = languages::all().find(|l| l.code == code) {
+                if language.model.path().is_some() {
+                    self.speak(language);
+                } else if self.download.is_none() {
+                    self.download = Some((language, 0));
+                    let to = self.to.clone();
+                    thread::spawn(move || {
+                        let result = language.model.download(|percent| drop(to.send_event(Msg::Progress(percent))));
+                        to.send_event(Msg::Downloaded(result)).ok();
+                    });
+                }
+                self.list_languages();
+            },
+        }
+        Ok(())
+    }
+
+    /// From the next dictation on.
+    fn speak(&mut self, language: Language) {
+        self.language = language;
+        unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&NSString::from_str(language.code)), ns_string!("language")) };
+    }
+
+    fn list_languages(&mut self) {
+        const LANGUAGES_AT: usize = 3;
+        let new = language_menu(self.language, self.download.is_some());
+        self.menu.remove(&self.languages).ok();
+        self.menu.insert(&new, LANGUAGES_AT).ok();
+        self.languages = new;
+    }
+
+    /// The icon, and the same in words as the menu's first line.
+    fn show(&self) {
+        let allowed = may_type(false);
+        let hands_free = self.recording.as_ref().is_some_and(|r| !r.by_key);
+        let (icon, says) = match (&self.recording, &self.problem, &self.download) {
+            (Some(_), ..) => ("mic.fill", "Listening…".into()),
+            (_, Some(p), _) if !allowed => ("mic.slash", p.clone()),
+            _ if !allowed => ("mic.slash", "Turn on Dictate in Accessibility…".into()),
+            (_, Some(p), _) => ("exclamationmark.triangle", p.clone()),
+            (.., Some((l, percent))) => ("arrow.down.circle", format!("Downloading {}… {percent}%", l.name)),
+            _ => ("mic", "Hold Right Option (⌥) and talk".into()),
+        };
+        self.status.set_text(&says);
+        self.status.set_enabled(!allowed); // then a click opens the setting
+        self.hands_free.set_text(if hands_free { "Stop Dictating" } else { "Dictate Hands-Free (Click the Icon to Stop)" });
+        self.tray.set_show_menu_on_left_click(!hands_free);
+        if let Some(button) = self.tray.ns_status_item().and_then(|i| i.button(MainThreadMarker::new()?)) {
+            button.setImage(symbol(icon, &says, self.recording.is_some()).as_deref());
+        }
+        self.tray.set_tooltip(Some(&says)).ok(); // also fits the clickable area to the icon
+    }
 }
 
 fn main() {
@@ -254,83 +524,30 @@ fn main() {
     event_loop.set_activation_policy(ActivationPolicy::Accessory); // no Dock icon, never takes focus
 
     let to = event_loop.create_proxy();
-    thread::spawn(move || watch_key(to));
-    let to = event_loop.create_proxy();
+    let (send, language) = (to.clone(), last_language());
+    thread::spawn(move || watch_key(send));
+    let (jobs, queue) = mpsc::channel();
+    let send = to.clone();
+    thread::spawn(move || recognize(queue, send, language));
+    let send = to.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| drop(send.send_event(Msg::Menu(e.id.0))))));
+    let send = to.clone();
     TrayIconEvent::set_event_handler(Some(move |e| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            to.send_event(Msg::Click).ok();
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Down, .. } = e {
+            send.send_event(Msg::Icon).ok();
         }
     }));
 
-    let (jobs, queue) = mpsc::channel();
-    let to = event_loop.create_proxy();
-    thread::spawn(move || {
-        let models = load_models();
-        let mut dictation = None;
-        let mut text = String::new(); // to type
-        for job in queue {
-            let finished = matches!(job, Job::Finish);
-            match job {
-                Job::Start(rate) => dictation = Some(Dictation::new(&models, rate)),
-                Job::Audio(pcm) => if let Some(d) = &mut dictation { text += &d.hear(&pcm) },
-                Job::Finish => if let Some(d) = dictation.take() { text += &d.finish() },
-                Job::Cancel => { dictation = None; text.clear() }
-            }
-            let mut status = IDLE;
-            if !text.is_empty() && may_type(false) {
-                type_text(&text);
-                text.clear();
-            } else if !text.is_empty() && finished {
-                copy(&text).ok();
-                text.clear();
-                // the switch that fixes this
-                Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").status().ok();
-                status = ON_CLIPBOARD;
-            }
-            if finished {
-                to.send_event(Msg::Show(status)).ok();
-            }
-        }
-    });
-
-    let mut tray = None;
-    let mut recording: Option<Recording> = None;
+    let mut app = None;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        let msg = match event {
+        match event {
             Event::NewEvents(StartCause::Init) => {
-                let menu = Menu::new();
-                menu.append_items(&[
-                    &MenuItem::new("Hold Right Option (⌥) and talk", false, None),
-                    &PredefinedMenuItem::separator(),
-                    &PredefinedMenuItem::quit(Some("Quit Dictate")),
-                ]).expect("menu");
-                let status = if may_type(true) { IDLE } else { LOCKED };
-                tray = Some(TrayIconBuilder::new().with_title(status).with_tooltip("Dictate").with_menu(Box::new(menu))
-                    .with_menu_on_left_click(false).build().expect("menu bar icon"));
-                return;
+                may_type(true); // asks for it, the first time
+                app = Some(App::new(to.clone(), jobs.clone(), language));
             }
-            Event::UserEvent(m) => m,
-            _ => return,
-        };
-        let Some(tray) = &tray else { return };
-        let show = |s| tray.set_title(Some(s));
-        let by_key = recording.as_ref().is_some_and(|r| r.by_key);
-        match msg {
-            Msg::Show(status) => if recording.is_none() { show(status) },
-            Msg::Key(true) | Msg::Click if recording.is_none() => match Recording::start(matches!(msg, Msg::Key(_)), jobs.clone()) {
-                Ok(r) => { recording = Some(r); show(RECORDING) }
-                Err(e) => { eprintln!("microphone: {e}"); show(NO_MIC) }
-            },
-            Msg::OtherKey if by_key => { recording = None; jobs.send(Job::Cancel).ok(); show(IDLE) }
-            Msg::Key(false) if by_key && recording.as_ref().unwrap().since.elapsed() < HOLD => { recording = None; jobs.send(Job::Cancel).ok(); show(IDLE) }
-            Msg::Key(false) if !by_key => {}
-            Msg::Key(false) | Msg::Click => {
-                recording = None; // first, so that all of its audio is in the queue
-                show(BUSY);
-                jobs.send(Job::Finish).ok();
-            }
-            Msg::Key(true) | Msg::OtherKey => {}
+            Event::UserEvent(msg) => if let Some(app) = &mut app { app.handle(msg) },
+            _ => {}
         }
     });
 }
@@ -368,21 +585,36 @@ mod tests {
         assert_eq!(typed(&[a, a, "=So I was thinking about the trip."]).concat(), "Okay, so I was thinking about the trip.");
         let a = "I was thinking about the trip next";
         assert_eq!(typed(&[a, a, "=So I was thinking about the trip next month."]).concat(), "I was thinking about the trip next month.");
+        // a sentence that becomes final when much of the next one is already typed
+        let next = (0..40).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let (open, mut t) = (|s: &str| Event::Partial { open: words(s), tail: vec![] }, Typist::default());
+        let mut all = t.take(vec![open(&format!("One two. {next}"))]) + &t.take(vec![open(&format!("One two. {next}"))]);
+        all += &t.take(vec![Event::Commit(words("One two.")), open(&next)]);
+        assert_eq!(all + &t.take(vec![Event::Commit(words(&next)), open("")]), format!("One two. {next}"));
+        // a word added among the last ones typed
+        let (a, b) = ("Or find option to directly", "Or find an option to directly add other languages");
+        assert_eq!(typed(&[a, a, b, b, "=Or find an option to directly add other languages."]).concat(), "Or find option to directly add other languages.");
+        // or one of them dropped
+        let (a, b) = ("I want to to go there now", "I want to go there now and stay");
+        assert_eq!(typed(&[a, a, b, b, "=I want to go there now and stay."]).concat(), "I want to to go there now and stay.");
         let a = "the design teams still need a";
         assert_eq!(typed(&[a, a, "=The design team still needs a break."]).concat(), "the design teams still needs a break.");
     }
 
     #[test]
     fn hears_speech_at_microphone_rates() {
-        let models = load_models();
-        for rate in [48_000, 44_100, 16_000] {
+        let models = load(languages::all().next().unwrap()).unwrap();
+        let speech = |rate: u32| -> Vec<f32> {
             let wav = std::env::temp_dir().join(format!("dictate-test-{rate}.wav"));
             assert!(Command::new("say").arg(format!("--data-format=LEF32@{rate}")).arg("-o").arg(&wav)
                 .arg("The quick brown fox jumps over the lazy dog, and then it sleeps in the sun.").status().unwrap().success());
-            let bytes = std::fs::read(&wav).unwrap();
+            let bytes = fs::read(&wav).unwrap();
             let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-            let pcm: Vec<f32> = bytes[data..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-            let mut d = Dictation::new(&models, rate);
+            bytes[data..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        for rate in [48_000, 44_100, 16_000] {
+            let pcm = speech(rate);
+            let mut d = Dictation::new(&models, "en", rate, "");
             let live: String = pcm.chunks(512).map(|c| d.hear(c)).collect();
             assert!(live.split(' ').count() >= 10, "typed while speaking: {live:?}");
             let all = live + &d.finish();
@@ -390,9 +622,14 @@ mod tests {
             assert_eq!(heard.clone().count(), said.clone().count(), "{all:?}");
             assert!(heard.zip(said).filter(|(h, s)| h != s).count() <= 1, "more than one word misheard: {all:?}");
         }
+        // stopped in the middle of a sentence: no "..." after it
+        let mut d = Dictation::new(&models, "en", 48_000, "");
+        let cut = d.hear(&speech(48_000)[..90_000]) + &d.finish();
+        assert!(cut.starts_with("The quick") || cut.starts_with("A quick"), "{cut:?}");
+        assert!(!cut.contains(".."), "{cut:?}");
         // silence, or nothing at all, types nothing
-        let mut d = Dictation::new(&models, 48_000);
+        let mut d = Dictation::new(&models, "en", 48_000, "");
         assert_eq!(d.hear(&[0.0; 96_000]) + &d.finish(), "");
-        assert_eq!(Dictation::new(&models, 48_000).finish(), "");
+        assert_eq!(Dictation::new(&models, "en", 48_000, "").finish(), "");
     }
 }
