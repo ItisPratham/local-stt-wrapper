@@ -1,0 +1,17 @@
+[package]
+name = "dictate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+core-foundation = "0.10"
+core-graphics = "0.25.0"
+cpal = "0.18.2"
+tao = "0.38.1"
+tinyasr = { path = "../tinyasr" }
+tray-icon = "0.29.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
