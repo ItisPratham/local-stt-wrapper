@@ -44,7 +44,9 @@ Accessibility lets an app see every key press. Dictate looks at Right Option, an
 
 ## Use
 
-Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go. For long dictation, choose Dictate Hands-Free in the menu, then click the icon or the bubble's stop button when you're done.
+Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go.
+
+For long dictation, press Right Option twice quickly and let go. Dictate keeps listening until you press the key once more. You can also start hands-free mode from the menu, and stop it with the bubble's stop button or a click on the icon.
 
 While you talk, the bubble shows the newest words. Grey words are guesses that can still change, and the rest are typed, so you can see a misheard word coming. It shows up on the screen you're typing on and goes away when the last words are typed. It never takes the keyboard from the app you're in, and clicks go through it, except on the stop button it has in hands-free mode. Turn off Show Bubble in the menu if you don't want it, for example while sharing your screen.
 
@@ -58,7 +60,7 @@ Click the icon for the menu. Its first line always says what's going on.
 | Arrow | Downloading a language |
 | Warning triangle | Something went wrong, and the first line of the menu says what |
 
-A press shorter than 0.3 seconds is ignored. If you press another key while holding Right Option, dictation stops, so typing special characters still works. Anything already typed stays.
+A single press shorter than 0.3 seconds is ignored. If you press another key while holding Right Option to talk, dictation stops, so typing special characters still works. Anything already typed stays. In hands-free mode, special characters don't stop it.
 
 To start Dictate when you log in, turn on Open at Login in the menu.
 
@@ -100,7 +102,7 @@ It has to be a modifier key. For anything other than an Option key, also change 
 cargo test --release
 ```
 
-The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, that the bubble shows what was really typed, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu or typing into other apps.
+The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, that the bubble shows what was really typed, that single, double and long presses are told apart, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu or typing into other apps.
 
 ## How it works
 

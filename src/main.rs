@@ -19,8 +19,10 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 /// Held to talk. A modifier key, so it types nothing itself (Control is out: twice opens Apple's own Dictation).
 const KEY: i64 = KeyCode::RIGHT_OPTION as i64;
-/// A shorter press is a slip, not dictation.
+/// A shorter press is a tap: two start hands-free dictation, one is a slip.
 const HOLD: Duration = Duration::from_millis(300);
+/// The longest wait between two taps that belong together.
+const BETWEEN: Duration = Duration::from_millis(400);
 /// How long the bubble stays after the last words, and with a problem.
 const LINGER: Duration = Duration::from_millis(600);
 const PROBLEM: Duration = Duration::from_secs(5);
@@ -44,9 +46,9 @@ fn may_type(ask: bool) -> bool {
 
 /// What the other threads, the icon and the menu tell the app.
 enum Msg {
-    Key(bool), // down?
-    OtherKey,  // pressed while KEY was down: a shortcut or a special character, not dictation
-    Icon,      // clicked
+    Key(bool, Instant), // down? and when: opening the microphone can hold up these messages
+    OtherKey,           // pressed while KEY was down: a shortcut or a special character, not dictation
+    Icon,               // clicked
     Menu(String),
     Permission, // to type, given or taken away
     Problem(String),
@@ -67,7 +69,7 @@ fn watch_key(to: EventLoopProxy<Msg>) {
                 CGEventType::FlagsChanged if e.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) == KEY => {
                     // the flag alone doesn't tell the two Option keys apart
                     down.set(!down.get() && e.get_flags().contains(CGEventFlags::CGEventFlagAlternate));
-                    to.send_event(Msg::Key(down.get())).ok();
+                    to.send_event(Msg::Key(down.get(), Instant::now())).ok();
                 }
                 CGEventType::KeyDown if down.get() && e.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID) != me => {
                     to.send_event(Msg::OtherKey).ok();
@@ -90,6 +92,36 @@ fn watch_key(to: EventLoopProxy<Msg>) {
     }
 }
 
+/// Tells what the presses of KEY mean.
+#[derive(Default)]
+struct Presses {
+    down: Option<Instant>,   // since when, if no other key was pressed meanwhile
+    tapped: Option<Instant>, // the end of a tap that a second one may follow
+}
+
+#[derive(Debug, PartialEq)]
+enum Press {
+    Hold,
+    Tap,
+    SecondTap,
+}
+
+impl Presses {
+    /// None if it was for another key.
+    fn up(&mut self, at: Instant) -> Option<Press> {
+        let down = self.down.take()?;
+        let second = self.tapped.take().is_some_and(|tapped| down - tapped <= BETWEEN);
+        if at - down >= HOLD {
+            return Some(Press::Hold);
+        }
+        if second {
+            return Some(Press::SecondTap);
+        }
+        self.tapped = Some(at);
+        Some(Press::Tap)
+    }
+}
+
 /// What the thread that recognizes and types is told.
 enum Job {
     Start(u32, Language), // sample rate
@@ -101,8 +133,7 @@ enum Job {
 /// The microphone, open; what it hears goes out as jobs.
 struct Recording {
     _stream: cpal::Stream, // dropping it releases the microphone
-    since: Instant,
-    by_key: bool,
+    by_key: bool,          // for as long as KEY is held; otherwise hands-free
 }
 
 impl Recording {
@@ -128,7 +159,7 @@ impl Recording {
             None,
         )?;
         stream.play()?;
-        Ok(Recording { _stream: stream, since: Instant::now(), by_key })
+        Ok(Recording { _stream: stream, by_key })
     }
 }
 
@@ -431,6 +462,7 @@ struct App {
     bubble: Bubble,
     due: Option<Instant>, // when the bubble comes up or goes
     language: Language,
+    presses: Presses,
     recording: Option<Recording>,
     download: Option<(Language, u64)>, // percent
     problem: Option<String>,           // until the next dictation
@@ -462,7 +494,7 @@ impl App {
         let click = to.clone();
         let bubble = Bubble::new(MainThreadMarker::new().unwrap(), move || drop(click.send_event(Msg::Icon)));
         let app = App {
-            to, jobs, tray, menu, status, hands_free, languages, show_bubble, login, bubble, due: None, language, recording: None, download: None, problem: None,
+            to, jobs, tray, menu, status, hands_free, languages, show_bubble, login, bubble, due: None, language, presses: Presses::default(), recording: None, download: None, problem: None,
         };
         app.show();
         app
@@ -474,9 +506,30 @@ impl App {
             // many a second, and nothing for the icon or the menu
             Msg::Level(loud) => return if self.recording.is_some() { self.bubble.level(loud) },
             Msg::Heard(typed, guess) => return self.bubble.hear(&typed, &guess),
-            Msg::Key(true) if self.recording.is_none() => self.start(true),
-            Msg::Key(false) if by_key => self.stop(self.recording.as_ref().unwrap().since.elapsed() >= HOLD),
-            Msg::OtherKey if by_key => self.stop(false),
+            Msg::Key(true, at) => {
+                self.presses.down = Some(at);
+                if self.recording.is_none() {
+                    self.start(true);
+                }
+            }
+            Msg::Key(false, at) => match (self.presses.up(at), &mut self.recording) {
+                (Some(Press::SecondTap), Some(r)) if r.by_key => {
+                    r.by_key = false; // goes on without the key
+                    self.due = Some(Instant::now());
+                }
+                (Some(press), Some(r)) if r.by_key => self.stop(press == Press::Hold),
+                (Some(_), Some(_)) => {
+                    self.presses.tapped = None; // or a second tap to be sure would start it again
+                    self.stop(true);
+                }
+                _ => {}
+            },
+            Msg::OtherKey => {
+                self.presses = Presses::default();
+                if by_key {
+                    self.stop(false);
+                }
+            }
             Msg::Icon if self.recording.is_some() && !by_key => self.stop(true),
             Msg::Menu(id) => {
                 self.problem = None;
@@ -598,7 +651,7 @@ impl App {
         let allowed = may_type(false);
         let hands_free = self.recording.as_ref().is_some_and(|r| !r.by_key);
         let (icon, says) = match (&self.recording, &self.problem, &self.download) {
-            (Some(_), ..) => ("mic.fill", "Listening…".into()),
+            (Some(r), ..) => ("mic.fill", if r.by_key { "Listening…" } else { "Listening. Press Right Option (⌥) to stop" }.into()),
             _ if !allowed => ("mic.slash", "Turn on Dictate in Accessibility…".into()),
             (_, Some(p), _) => ("exclamationmark.triangle", p.clone()),
             (.., Some((l, percent))) => ("arrow.down.circle", format!("Downloading {}… {percent}%", l.name)),
@@ -606,7 +659,7 @@ impl App {
         };
         self.status.set_text(&says);
         self.status.set_enabled(!allowed); // then a click opens the setting
-        self.hands_free.set_text(if hands_free { "Stop Dictating" } else { "Dictate Hands-Free (Click the Icon to Stop)" });
+        self.hands_free.set_text(if hands_free { "Stop Dictating" } else { "Dictate Hands-Free (Press Right Option Twice)" });
         self.tray.set_show_menu_on_left_click(!hands_free);
         if let Some(button) = self.tray.ns_status_item().and_then(|i| i.button(MainThreadMarker::new()?)) {
             button.setImage(symbol(icon, &says, self.recording.is_some()).as_deref());
@@ -680,6 +733,26 @@ mod tests {
         // a sentence becomes final while the next one has begun
         assert_eq!(typed(&["One two. Three four five", "One two. Three four five six", "=One two.", "Three four five six", "=Three four five six."]),
             ["", "One two. Three four", "", "", " five six."]);
+    }
+
+    #[test]
+    fn presses_mean_what_they_should() {
+        let start = Instant::now();
+        // (down, up) in milliseconds; what the last one means
+        let last = |presses: &[(u64, u64)]| {
+            let (mut p, at) = (Presses::default(), |ms| start + Duration::from_millis(ms));
+            presses.iter().map(|&(down, up)| { p.down = Some(at(down)); p.up(at(up)) }).last().unwrap()
+        };
+        assert_eq!(last(&[(0, 120)]), Some(Press::Tap));
+        assert_eq!(last(&[(0, 2000)]), Some(Press::Hold));
+        assert_eq!(last(&[(0, 120), (300, 420)]), Some(Press::SecondTap));
+        assert_eq!(last(&[(0, 120), (900, 1000)]), Some(Press::Tap), "too long after the first");
+        assert_eq!(last(&[(0, 120), (900, 1000), (1200, 1300)]), Some(Press::SecondTap));
+        assert_eq!(last(&[(0, 120), (300, 2000)]), Some(Press::Hold), "a slip, then dictation");
+        assert_eq!(last(&[(0, 2000), (2200, 2300)]), Some(Press::Tap), "dictation, then a slip");
+        assert_eq!(last(&[(0, 120), (300, 420), (600, 700)]), Some(Press::Tap), "the third starts over");
+        // with another key meanwhile it means nothing
+        assert_eq!(Presses::default().up(start), None);
     }
 
     #[test]
