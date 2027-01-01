@@ -6,6 +6,17 @@ Speech recognition runs on your Mac with [tinyasr](https://github.com/dkaraush/t
 
 The app is about 40 MB, almost all of it the speech model, and uses around 70 MB of memory when idle.
 
+## Install
+
+You need an Apple Silicon Mac on macOS 13 or later, though I've only run it on macOS 27.
+
+1. Download the `.dmg` from the [latest release](https://github.com/ItisPratham/local-stt-wrapper/releases/latest), open it, and drag Dictate into Applications.
+2. Open Dictate. macOS will refuse, because I don't pay for an Apple developer account and so Apple hasn't checked the app. Close the message.
+3. Within an hour, go to System Settings > Privacy & Security, scroll down to Security, click Open Anyway and enter your password. Each new version needs this once.
+4. Give it the two [permissions](#permissions) it asks for.
+
+Updating also makes macOS forget the Accessibility permission. Remove Dictate from that list with the minus button, open the new version and turn it on again.
+
 ## Build
 
 You need Rust 1.92 or newer and the Xcode command line tools. This repo uses SHA-256 commit hashes, so very old versions of Git (before 2.29) can't clone it. I've only run it on an Apple Silicon Mac (M1, macOS 27).
@@ -32,6 +43,8 @@ open Dictate.app
 This was built against tinyasr commit `c2e03f2`. If a later version breaks the build, that's the one to go back to.
 
 `bundle.sh` signs the app with the first code signing certificate in your keychain. If you don't have one it signs ad hoc, which works, but macOS will forget the Accessibility permission every time you rebuild.
+
+To make the `.dmg`, run `./dmg.sh`. It always signs ad hoc, because a free certificate would put your Apple ID in every copy and macOS would still block the app.
 
 ## Permissions
 

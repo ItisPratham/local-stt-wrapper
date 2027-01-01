@@ -1,3 +1,4 @@
 target/
 Dictate.app/
 .DS_Store
+*.dmg
