@@ -1,11 +1,13 @@
 //! Menu bar dictation: hold Right Option and talk. The text is typed wherever the cursor is, as you speak.
 //! Everything runs on this Mac.
+mod bubble;
 mod languages;
 
 use std::{cell::Cell, fs, io::{self, Write}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, mpsc}, thread, time::{Duration, Instant}};
 
 use core_foundation::{base::TCFType, boolean::CFBoolean, dictionary::{CFDictionary, CFDictionaryRef}, runloop::CFRunLoop, string::CFString};
 use core_graphics::{event::{CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult, EventField, KeyCode}, event_source::{CGEventSource, CGEventSourceStateID}};
+use bubble::Bubble;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use languages::Language;
 use objc2::{MainThreadMarker, rc::Retained};
@@ -19,6 +21,9 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 const KEY: i64 = KeyCode::RIGHT_OPTION as i64;
 /// A shorter press is a slip, not dictation.
 const HOLD: Duration = Duration::from_millis(300);
+/// How long the bubble stays after the last words, and with a problem.
+const LINGER: Duration = Duration::from_millis(600);
+const PROBLEM: Duration = Duration::from_secs(5);
 /// The newest words are still guesses ("to next" becomes "to next Tuesday"): this many wait for more speech. Text
 /// then runs about 0.7 s behind; waiting for more words took longer and was no more accurate.
 const GUESSES: usize = 2;
@@ -47,6 +52,9 @@ enum Msg {
     Problem(String),
     Progress(u64), // of a download, in percent
     Downloaded(Result<(), String>),
+    Level(f32),            // how loud it is
+    Heard(String, String), // the newest words typed, and the ones that may still change
+    Done(bool),            // a dictation is typed; whether there was anything to type
 }
 
 /// Watches KEY from its own thread, from when the user allows it on.
@@ -98,14 +106,24 @@ struct Recording {
 }
 
 impl Recording {
-    fn start(by_key: bool, language: Language, jobs: mpsc::Sender<Job>) -> Result<Recording, Box<dyn std::error::Error>> {
+    fn start(by_key: bool, language: Language, jobs: mpsc::Sender<Job>, to: EventLoopProxy<Msg>) -> Result<Recording, Box<dyn std::error::Error>> {
         let mic = cpal::default_host().default_input_device().ok_or("none found")?;
         let config = mic.default_input_config()?.config();
         let channels = config.channels as usize;
         jobs.send(Job::Start(config.sample_rate, language))?;
+        let (often, mut power, mut count) = (config.sample_rate as usize / 20, 0.0, 0); // 20 times a second
         let stream = mic.build_input_stream(
             config,
-            move |data: &[f32], _: &_| drop(jobs.send(Job::Audio(data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect()))),
+            move |data: &[f32], _: &_| {
+                let pcm: Vec<f32> = data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect();
+                power += pcm.iter().map(|x| x * x).sum::<f32>();
+                count += pcm.len();
+                if count >= often {
+                    to.send_event(Msg::Level((power / count as f32).sqrt())).ok();
+                    (power, count) = (0.0, 0);
+                }
+                jobs.send(Job::Audio(pcm)).ok();
+            },
             |e| eprintln!("microphone: {e}"),
             None,
         )?;
@@ -148,11 +166,16 @@ impl Dictation<'_> {
     }
 
     /// The rest of the text, with a space for what comes next.
-    fn finish(mut self) -> String {
+    fn finish(&mut self) -> String {
         let mut text = self.hear(&vec![0.0; self.rate as usize / 25 * 2]);
-        text += &self.typist.take(self.session.finish());
-        // tinyasr's mark for a sentence that was cut off; letting go of the key soon after a word is enough for it
-        text.truncate(text.trim_end_matches("...").len());
+        let mut events = self.session.finish();
+        for e in &mut events {
+            // tinyasr's mark for a sentence that was cut off; letting go of the key soon after a word is enough for it
+            if let tinyasr::Event::Commit(words) = e && let Some(last) = words.last_mut() {
+                last.text.truncate(last.text.trim_end_matches("...").len());
+            }
+        }
+        text += &self.typist.take(events);
         if self.spaced && !self.typist.typed.is_empty() {
             text.push(' ');
         }
@@ -166,7 +189,7 @@ impl Dictation<'_> {
 struct Typist {
     words: Vec<tinyasr::Word>, // the dictation as recognized now
     done: usize,               // of them, final
-    typed: Vec<String>,
+    typed: Vec<tinyasr::Word>, // as they were then; `words` may have changed since
     at: usize, // the place in `words` after the last one typed
 }
 
@@ -204,10 +227,17 @@ impl Typist {
                 text.push(' ');
             }
             text += &w.text;
-            self.typed.push(plain(&w.text));
+            self.typed.push(w.clone());
             self.at += 1;
         }
         text
+    }
+
+    /// For the bubble: the newest words typed, and the ones that wait.
+    fn view(&self) -> (String, String) {
+        let text = |words: &[tinyasr::Word]| words.iter().map(|w| if w.join { w.text.clone() } else { format!(" {}", w.text) }).collect::<String>();
+        let (typed, guess) = (text(&self.typed[self.typed.len().saturating_sub(16)..]), text(&self.words[self.at.min(self.words.len())..]));
+        if typed.is_empty() { (typed, guess.trim_start().into()) } else { (typed.trim_start().into(), guess) }
     }
 
     /// Where to go on in `words`, now that they have changed. A second look can add, drop or change words around the
@@ -217,7 +247,8 @@ impl Typist {
         const SPAN: usize = 12; // words looked at on each side
         let from = self.at.min(self.words.len()).saturating_sub(SPAN + 4);
         let near: Vec<String> = self.words[from..].iter().take(2 * (SPAN + 4)).map(|w| plain(&w.text)).collect();
-        let before = changes(self.typed.iter().skip(self.typed.len().saturating_sub(SPAN)), near.iter());
+        let typed: Vec<String> = self.typed.iter().skip(self.typed.len().saturating_sub(SPAN)).map(|w| plain(&w.text)).collect();
+        let before = changes(typed.iter(), near.iter());
         let after = changes(waiting.iter().take(SPAN).rev(), near.iter().rev());
         from + (0..=near.len()).min_by_key(|&i| before[i] + after[near.len() - i]).unwrap()
     }
@@ -249,6 +280,7 @@ fn recognize(queue: mpsc::Receiver<Job>, to: EventLoopProxy<Msg>, mut language: 
         let models = load(language);
         let mut dictation = None;
         let mut text = String::new(); // to type
+        let mut view = Default::default();
         loop {
             let Some(job) = next.take().or_else(|| queue.recv().ok()) else { return };
             let finished = matches!(job, Job::Finish);
@@ -264,20 +296,27 @@ fn recognize(queue: mpsc::Receiver<Job>, to: EventLoopProxy<Msg>, mut language: 
                     Err(e) => drop(to.send_event(Msg::Problem(format!("Couldn't load {}: {e}", language.name)))),
                 },
                 Job::Audio(pcm) => if let Some(d) = &mut dictation { text += &d.hear(&pcm) },
-                Job::Finish => if let Some(d) = dictation.take() { text += &d.finish() },
+                Job::Finish => if let Some(d) = &mut dictation { text += &d.finish() },
                 Job::Cancel => { dictation = None; text.clear() }
             }
-            if text.is_empty() {
-                continue;
+            if let Some(d) = &dictation && view != d.typist.view() {
+                view = d.typist.view();
+                to.send_event(Msg::Heard(view.0.clone(), view.1.clone())).ok();
             }
-            if may_type(false) {
+            if !text.is_empty() && may_type(false) {
                 type_text(&text);
                 text.clear();
-            } else if finished {
-                copy(&text).ok();
-                text.clear();
-                open_accessibility().ok(); // the switch that fixes this
-                to.send_event(Msg::Problem("Text copied. To type it, turn on Dictate in Accessibility…".into())).ok();
+            }
+            if finished {
+                let said = dictation.take().is_some_and(|d| !d.typist.typed.is_empty());
+                if text.is_empty() {
+                    to.send_event(Msg::Done(said)).ok();
+                } else {
+                    copy(&text).ok();
+                    text.clear();
+                    to.send_event(Msg::Problem("Copied. Typing isn't allowed yet".into())).ok();
+                    open_accessibility().ok(); // the switch that fixes this
+                }
             }
         }
     }
@@ -314,6 +353,11 @@ fn copy(text: &str) -> io::Result<()> {
 
 fn open_accessibility() -> io::Result<()> {
     Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").status().map(drop)
+}
+
+/// The setting for when the bubble is turned off.
+fn no_bubble() -> &'static NSString {
+    ns_string!("noBubble")
 }
 
 fn words_file() -> PathBuf {
@@ -382,7 +426,10 @@ struct App {
     status: MenuItem,
     hands_free: MenuItem,
     languages: Submenu,
+    show_bubble: CheckMenuItem,
     login: CheckMenuItem,
+    bubble: Bubble,
+    due: Option<Instant>, // when the bubble comes up or goes
     language: Language,
     recording: Option<Recording>,
     download: Option<(Language, u64)>, // percent
@@ -395,6 +442,7 @@ impl App {
         let status = MenuItem::with_id("status", "", false, None);
         let hands_free = MenuItem::with_id("hands-free", "", true, None);
         let languages = language_menu(language, false);
+        let show_bubble = CheckMenuItem::with_id("bubble", "Show Bubble", true, !NSUserDefaults::standardUserDefaults().boolForKey(no_bubble()), None);
         let login = CheckMenuItem::with_id("login", "Open at Login", true, opens_at_login(), None);
         menu.append_items(&[
             &status,
@@ -403,6 +451,7 @@ impl App {
             &languages, // LANGUAGES_AT
             &MenuItem::with_id("words", "Names and Words…", true, None),
             &PredefinedMenuItem::separator(),
+            &show_bubble,
             &login,
             &PredefinedMenuItem::quit(Some("Quit Dictate")),
         ]).expect("menu");
@@ -410,7 +459,11 @@ impl App {
         if let Some(item) = tray.ns_status_item() {
             item.setLength(NSSquareStatusItemLength); // or the icons beside it would move with every change
         }
-        let app = App { to, jobs, tray, menu, status, hands_free, languages, login, language, recording: None, download: None, problem: None };
+        let click = to.clone();
+        let bubble = Bubble::new(MainThreadMarker::new().unwrap(), move || drop(click.send_event(Msg::Icon)));
+        let app = App {
+            to, jobs, tray, menu, status, hands_free, languages, show_bubble, login, bubble, due: None, language, recording: None, download: None, problem: None,
+        };
         app.show();
         app
     }
@@ -418,17 +471,29 @@ impl App {
     fn handle(&mut self, msg: Msg) {
         let by_key = self.recording.as_ref().is_some_and(|r| r.by_key);
         match msg {
+            // many a second, and nothing for the icon or the menu
+            Msg::Level(loud) => return if self.recording.is_some() { self.bubble.level(loud) },
+            Msg::Heard(typed, guess) => return self.bubble.hear(&typed, &guess),
             Msg::Key(true) if self.recording.is_none() => self.start(true),
             Msg::Key(false) if by_key => self.stop(self.recording.as_ref().unwrap().since.elapsed() >= HOLD),
             Msg::OtherKey if by_key => self.stop(false),
             Msg::Icon if self.recording.is_some() && !by_key => self.stop(true),
-            Msg::Menu(id) => self.problem = self.choose(&id).err(),
-            Msg::Problem(p) => self.problem = Some(p),
+            Msg::Menu(id) => {
+                self.problem = None;
+                if let Err(p) = self.choose(&id) {
+                    self.fail(p);
+                }
+            }
+            Msg::Problem(p) => self.fail(p),
+            Msg::Done(said) => if self.recording.is_none() {
+                let end = Instant::now() + if said { LINGER } else { Duration::ZERO };
+                self.due = Some(self.due.map_or(end, |due| due.max(end))); // a problem stays longer
+            },
             Msg::Progress(percent) => if let Some(d) = &mut self.download { d.1 = percent },
             Msg::Downloaded(result) => if let Some((language, _)) = self.download.take() {
                 match result {
                     Ok(()) => self.speak(language),
-                    Err(e) => self.problem = Some(format!("Couldn't download {}: {e}", language.name)),
+                    Err(e) => self.fail(format!("Couldn't download {}: {e}", language.name)),
                 }
                 self.list_languages();
             },
@@ -439,15 +504,46 @@ impl App {
 
     fn start(&mut self, by_key: bool) {
         self.problem = None;
-        match Recording::start(by_key, self.language, self.jobs.clone()) {
-            Ok(r) => self.recording = Some(r),
-            Err(e) => self.problem = Some(format!("Couldn't open the microphone: {e}")),
+        match Recording::start(by_key, self.language, self.jobs.clone(), self.to.clone()) {
+            Ok(r) => {
+                self.recording = Some(r);
+                self.due = Some(Instant::now() + HOLD); // not for a slip, or a special character
+            }
+            Err(e) => self.fail(format!("Couldn't open the microphone: {e}")),
+        }
+    }
+
+    /// Until the next dictation the menu says it. The bubble does for a while, unless it is showing words.
+    fn fail(&mut self, problem: String) {
+        if self.show_bubble.is_checked() && !(self.recording.is_some() && self.bubble.is_up()) {
+            self.bubble.warn(&problem);
+            self.due = Some(Instant::now() + PROBLEM);
+        }
+        self.problem = Some(problem);
+    }
+
+    /// Brings the bubble up or takes it away, when that is due.
+    fn tick(&mut self) {
+        if self.due.is_none_or(|due| Instant::now() < due) {
+            return;
+        }
+        self.due = None;
+        match &self.recording {
+            Some(r) if self.problem.is_none() && self.show_bubble.is_checked() => {
+                let name = self.language.name.split(" (").next();
+                self.bubble.listen(name.filter(|_| self.language.code != "en"), !r.by_key);
+            }
+            _ => self.bubble.hide(),
         }
     }
 
     fn stop(&mut self, keep: bool) {
         self.recording = None; // first, so that all of its audio is in the queue
         self.jobs.send(if keep { Job::Finish } else { Job::Cancel }).ok();
+        self.bubble.quiet();
+        if !keep {
+            self.due = Some(Instant::now());
+        }
     }
 
     /// Does what the menu item with this id says.
@@ -455,11 +551,12 @@ impl App {
         match id {
             "status" => open_accessibility().map_err(|e| e.to_string())?,
             "hands-free" if self.recording.is_some() => self.stop(true),
-            "hands-free" => {
-                self.start(false);
-                return self.problem.take().map_or(Ok(()), Err);
-            }
+            "hands-free" => self.start(false),
             "words" => open_words().map_err(|e| format!("Couldn't open the list: {e}"))?,
+            "bubble" => {
+                NSUserDefaults::standardUserDefaults().setBool_forKey(!self.show_bubble.is_checked(), no_bubble());
+                self.due = Some(Instant::now());
+            }
             "login" => {
                 let result = open_at_login(!opens_at_login());
                 self.login.set_checked(opens_at_login());
@@ -502,7 +599,6 @@ impl App {
         let hands_free = self.recording.as_ref().is_some_and(|r| !r.by_key);
         let (icon, says) = match (&self.recording, &self.problem, &self.download) {
             (Some(_), ..) => ("mic.fill", "Listening…".into()),
-            (_, Some(p), _) if !allowed => ("mic.slash", p.clone()),
             _ if !allowed => ("mic.slash", "Turn on Dictate in Accessibility…".into()),
             (_, Some(p), _) => ("exclamationmark.triangle", p.clone()),
             (.., Some((l, percent))) => ("arrow.down.circle", format!("Downloading {}… {percent}%", l.name)),
@@ -521,7 +617,8 @@ impl App {
 
 fn main() {
     let mut event_loop = EventLoopBuilder::<Msg>::with_user_event().build();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory); // no Dock icon, never takes focus
+    event_loop.set_activation_policy(ActivationPolicy::Accessory); // no Dock icon
+    event_loop.set_activate_ignoring_other_apps(false); // nor does it take the keyboard when it starts
 
     let to = event_loop.create_proxy();
     let (send, language) = (to.clone(), last_language());
@@ -540,7 +637,6 @@ fn main() {
 
     let mut app = None;
     event_loop.run(move |event, _, flow| {
-        *flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
                 may_type(true); // asks for it, the first time
@@ -548,6 +644,13 @@ fn main() {
             }
             Event::UserEvent(msg) => if let Some(app) = &mut app { app.handle(msg) },
             _ => {}
+        }
+        *flow = ControlFlow::Wait;
+        if let Some(app) = &mut app {
+            app.tick();
+            if let Some(due) = app.due {
+                *flow = ControlFlow::WaitUntil(due);
+            }
         }
     });
 }
@@ -577,6 +680,20 @@ mod tests {
         // a sentence becomes final while the next one has begun
         assert_eq!(typed(&["One two. Three four five", "One two. Three four five six", "=One two.", "Three four five six", "=Three four five six."]),
             ["", "One two. Three four", "", "", " five six."]);
+    }
+
+    #[test]
+    fn the_bubble_tells_typed_words_from_guesses() {
+        let mut t = Typist::default();
+        let open = |s: &str| vec![Event::Partial { open: words(s), tail: vec![] }];
+        t.take(open("Move it"));
+        assert_eq!(t.view(), (String::new(), "Move it".into()));
+        t.take(open("Move it to next to"));
+        t.take(open("Move it to next Tuesday"));
+        assert_eq!(t.view(), ("Move it to".into(), " next Tuesday".into()));
+        // typed is typed, whatever the recognizer thinks of it now
+        t.take(vec![Event::Commit(words("Moved it to next Tuesday.")), open("").remove(0)]);
+        assert_eq!(t.view(), ("Move it to next Tuesday.".into(), String::new()));
     }
 
     #[test]

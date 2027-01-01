@@ -1,6 +1,6 @@
 # Dictate
 
-Dictation for macOS that lives in the menu bar. Hold Right Option and talk, and the text is typed wherever your cursor is while you're still speaking.
+Dictation for macOS that lives in the menu bar. Hold Right Option and talk, and the text is typed wherever your cursor is while you're still speaking. A small bubble at the bottom of the screen shows what it hears.
 
 Speech recognition runs on your Mac with [tinyasr](https://github.com/dkaraush/tinyasr), so your audio never leaves the machine. English, Russian and Ukrainian come with the app, and you can add 70 more languages from its menu. Those downloads are the only time Dictate goes online.
 
@@ -44,7 +44,9 @@ Accessibility lets an app see every key press. Dictate looks at Right Option, an
 
 ## Use
 
-Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go. For long dictation, choose Dictate Hands-Free in the menu and click the icon when you're done.
+Hold Right Option (⌥) for as long as you're talking. Words appear a little under a second after you say them, and the last few when you let go. For long dictation, choose Dictate Hands-Free in the menu, then click the icon or the bubble's stop button when you're done.
+
+While you talk, the bubble shows the newest words. Grey words are guesses that can still change, and the rest are typed, so you can see a misheard word coming. It shows up on the screen you're typing on and goes away when the last words are typed. It never takes the keyboard from the app you're in, and clicks go through it, except on the stop button it has in hands-free mode. Turn off Show Bubble in the menu if you don't want it, for example while sharing your screen.
 
 Click the icon for the menu. Its first line always says what's going on.
 
@@ -98,13 +100,15 @@ It has to be a modifier key. For anything other than an Option key, also change 
 cargo test --release
 ```
 
-The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu or typing into other apps.
+The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, that the bubble shows what was really typed, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu or typing into other apps.
 
 ## How it works
 
 One thread watches the key and tells the main thread, which owns the menu bar icon and opens the microphone only while you record. The audio goes to a third thread, which resamples it to 16 kHz and feeds it to tinyasr's live mode.
 
 tinyasr reports its best guess at the current sentence about three times a second, and the newest words often change. `Typist` in `main.rs` types a word once it has come back the same twice and has two more after it, or once tinyasr marks the sentence as final. When a second look adds or drops a word, it finds its place again by lining up the words on both sides. Text goes out as keyboard events, so your clipboard is left alone unless typing isn't allowed.
+
+The bubble is in `src/bubble.rs`. It's a panel that can't become the active window, and its stop button is a second, tiny one on top, because macOS lets clicks through a whole window or not at all.
 
 The languages, their files and checksums are in `src/languages.rs`. They match tinyasr commit `c2e03f2`, so languages added there later need a new entry here.
 
