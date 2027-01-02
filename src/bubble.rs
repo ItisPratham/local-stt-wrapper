@@ -209,7 +209,7 @@ impl Bubble {
     }
 }
 
-fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+pub fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }
 
@@ -229,7 +229,7 @@ fn panel(mtm: MainThreadMarker, size: NSSize) -> (Retained<NSPanel>, Retained<NS
     (panel, view)
 }
 
-fn shape(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
+pub fn shape(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
     let shape = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
     shape.setBoxType(NSBoxType::Custom);
     shape.setTitlePosition(NSTitlePosition::NoTitle);
@@ -238,7 +238,7 @@ fn shape(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
     shape
 }
 
-fn symbol(mtm: MainThreadMarker, name: &NSString, size: f64, color: &NSColor) -> Retained<NSImageView> {
+pub fn symbol(mtm: MainThreadMarker, name: &NSString, size: f64, color: &NSColor) -> Retained<NSImageView> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(name, None).unwrap_or_default();
     let view = NSImageView::imageViewWithImage(&image, mtm);
     view.setContentTintColor(Some(color));

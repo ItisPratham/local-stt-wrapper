@@ -2,6 +2,7 @@
 //! Everything runs on this Mac.
 mod bubble;
 mod languages;
+mod setup;
 
 use std::{cell::Cell, fs, io::{self, Write}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, mpsc}, thread, time::{Duration, Instant}};
 
@@ -10,6 +11,7 @@ use core_graphics::{event::{CGEvent, CGEventFlags, CGEventTap, CGEventTapLocatio
 use bubble::Bubble;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use languages::Language;
+use setup::{Microphone, Setup};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{NSColor, NSImage, NSImageSymbolConfiguration, NSSquareStatusItemLength};
 use objc2_foundation::{NSArray, NSString, NSUserDefaults, ns_string};
@@ -346,7 +348,7 @@ fn recognize(queue: mpsc::Receiver<Job>, to: EventLoopProxy<Msg>, mut language: 
                     copy(&text).ok();
                     text.clear();
                     to.send_event(Msg::Problem("Copied. Typing isn't allowed yet".into())).ok();
-                    open_accessibility().ok(); // the switch that fixes this
+                    open_settings("Privacy_Accessibility").ok(); // the switch that fixes this
                 }
             }
         }
@@ -382,8 +384,14 @@ fn copy(text: &str) -> io::Result<()> {
     p.wait().map(drop)
 }
 
-fn open_accessibility() -> io::Result<()> {
-    Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").status().map(drop)
+/// A list in System Settings > Privacy & Security.
+fn open_settings(list: &str) -> io::Result<()> {
+    Command::new("open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{list}")).status().map(drop)
+}
+
+/// The setting for whether typing was ever allowed.
+fn typed_before() -> &'static NSString {
+    ns_string!("typedBefore")
 }
 
 /// The setting for when the bubble is turned off.
@@ -460,6 +468,8 @@ struct App {
     show_bubble: CheckMenuItem,
     login: CheckMenuItem,
     bubble: Bubble,
+    setup: Option<Setup>, // once it was needed
+    asked: bool,          // for Accessibility, since the start
     due: Option<Instant>, // when the bubble comes up or goes
     language: Language,
     presses: Presses,
@@ -494,7 +504,7 @@ impl App {
         let click = to.clone();
         let bubble = Bubble::new(MainThreadMarker::new().unwrap(), move || drop(click.send_event(Msg::Icon)));
         let app = App {
-            to, jobs, tray, menu, status, hands_free, languages, show_bubble, login, bubble, due: None, language, presses: Presses::default(), recording: None, download: None, problem: None,
+            to, jobs, tray, menu, status, hands_free, languages, show_bubble, login, bubble, setup: None, asked: false, due: None, language, presses: Presses::default(), recording: None, download: None, problem: None,
         };
         app.show();
         app
@@ -542,6 +552,7 @@ impl App {
                 let end = Instant::now() + if said { LINGER } else { Duration::ZERO };
                 self.due = Some(self.due.map_or(end, |due| due.max(end))); // a problem stays longer
             },
+            Msg::Permission if may_type(false) => NSUserDefaults::standardUserDefaults().setBool_forKey(true, typed_before()),
             Msg::Progress(percent) => if let Some(d) = &mut self.download { d.1 = percent },
             Msg::Downloaded(result) => if let Some((language, _)) = self.download.take() {
                 match result {
@@ -557,6 +568,9 @@ impl App {
 
     fn start(&mut self, by_key: bool) {
         self.problem = None;
+        if setup::microphone() != Microphone::Allowed {
+            return self.set_up(); // it would record silence
+        }
         match Recording::start(by_key, self.language, self.jobs.clone(), self.to.clone()) {
             Ok(r) => {
                 self.recording = Some(r);
@@ -573,6 +587,20 @@ impl App {
             self.due = Some(Instant::now() + PROBLEM);
         }
         self.problem = Some(problem);
+    }
+
+    /// Opens the window for the permissions.
+    fn set_up(&mut self) {
+        let to = self.to.clone();
+        self.setup.get_or_insert_with(|| Setup::new(MainThreadMarker::new().unwrap(), move |ask| drop(to.send_event(Msg::Menu(ask.into()))))).open();
+        self.look_at_permissions();
+    }
+
+    fn look_at_permissions(&mut self) {
+        let Some(setup) = self.setup.as_mut().filter(|s| s.is_open()) else { return };
+        if setup.show(may_type(false), NSUserDefaults::standardUserDefaults().boolForKey(typed_before()), setup::microphone()) {
+            self.show();
+        }
     }
 
     /// Brings the bubble up or takes it away, when that is due.
@@ -602,7 +630,16 @@ impl App {
     /// Does what the menu item with this id says.
     fn choose(&mut self, id: &str) -> Result<(), String> {
         match id {
-            "status" => open_accessibility().map_err(|e| e.to_string())?,
+            "status" => self.set_up(),
+            "accessibility" => {
+                may_type(true); // puts Dictate in the list and asks, but maybe not a second time
+                if std::mem::replace(&mut self.asked, true) {
+                    open_settings("Privacy_Accessibility").map_err(|e| e.to_string())?;
+                }
+            }
+            "microphone" if setup::microphone() == Microphone::NotAsked => setup::ask_for_microphone(),
+            "microphone" => open_settings("Privacy_Microphone").map_err(|e| e.to_string())?,
+            "done" => if let Some(setup) = &self.setup { setup.close() },
             "hands-free" if self.recording.is_some() => self.stop(true),
             "hands-free" => self.start(false),
             "words" => open_words().map_err(|e| format!("Couldn't open the list: {e}"))?,
@@ -648,17 +685,17 @@ impl App {
 
     /// The icon, and the same in words as the menu's first line.
     fn show(&self) {
-        let allowed = may_type(false);
+        let allowed = may_type(false) && setup::microphone() == Microphone::Allowed;
         let hands_free = self.recording.as_ref().is_some_and(|r| !r.by_key);
         let (icon, says) = match (&self.recording, &self.problem, &self.download) {
             (Some(r), ..) => ("mic.fill", if r.by_key { "Listening…" } else { "Listening. Press Right Option (⌥) to stop" }.into()),
-            _ if !allowed => ("mic.slash", "Turn on Dictate in Accessibility…".into()),
+            _ if !allowed => ("mic.slash", "Finish Setup…".into()),
             (_, Some(p), _) => ("exclamationmark.triangle", p.clone()),
             (.., Some((l, percent))) => ("arrow.down.circle", format!("Downloading {}… {percent}%", l.name)),
             _ => ("mic", "Hold Right Option (⌥) and talk".into()),
         };
         self.status.set_text(&says);
-        self.status.set_enabled(!allowed); // then a click opens the setting
+        self.status.set_enabled(!allowed); // then a click opens the window for it
         self.hands_free.set_text(if hands_free { "Stop Dictating" } else { "Dictate Hands-Free (Press Right Option Twice)" });
         self.tray.set_show_menu_on_left_click(!hands_free);
         if let Some(button) = self.tray.ns_status_item().and_then(|i| i.button(MainThreadMarker::new()?)) {
@@ -692,8 +729,10 @@ fn main() {
     event_loop.run(move |event, _, flow| {
         match event {
             Event::NewEvents(StartCause::Init) => {
-                may_type(true); // asks for it, the first time
-                app = Some(App::new(to.clone(), jobs.clone(), language));
+                let app = app.insert(App::new(to.clone(), jobs.clone(), language));
+                if !may_type(false) || setup::microphone() != Microphone::Allowed {
+                    app.set_up();
+                }
             }
             Event::UserEvent(msg) => if let Some(app) = &mut app { app.handle(msg) },
             _ => {}
@@ -701,7 +740,10 @@ fn main() {
         *flow = ControlFlow::Wait;
         if let Some(app) = &mut app {
             app.tick();
-            if let Some(due) = app.due {
+            app.look_at_permissions();
+            // nothing tells when a permission is given
+            let look = app.setup.as_ref().is_some_and(Setup::is_open).then(|| Instant::now() + Duration::from_secs(1));
+            if let Some(due) = app.due.into_iter().chain(look).min() {
                 *flow = ControlFlow::WaitUntil(due);
             }
         }

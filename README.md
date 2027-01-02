@@ -29,7 +29,7 @@ You need an Apple Silicon Mac on macOS 13 or later, though I've only run it on m
 1. Download the `.dmg` from the [latest release](https://github.com/ItisPratham/local-stt-wrapper/releases/latest), open it, and drag Dictate into Applications.
 2. Open Dictate. macOS will refuse, because I don't pay for an Apple developer account and so Apple hasn't checked the app. Close the message.
 3. Within an hour, go to System Settings > Privacy & Security, scroll down to Security, click Open Anyway and enter your password. Each new version needs this once.
-4. Give it the two [permissions](#permissions) it asks for.
+4. A small window opens for the two [permissions](#permissions) Dictate needs. Click Turn On and Allow there. Each gets a green tick once macOS says yes.
 
 If you'd rather use Terminal, this command replaces steps 2 and 3. It removes the mark macOS puts on downloads, so macOS no longer checks this app before opening it:
 
@@ -37,7 +37,7 @@ If you'd rather use Terminal, this command replaces steps 2 and 3. It removes th
 xattr -dr com.apple.quarantine /Applications/Dictate.app
 ```
 
-Updating also makes macOS forget the Accessibility permission. Remove Dictate from that list with the minus button, open the new version and turn it on again.
+Updating also makes macOS forget the Accessibility permission, even though the switch still looks on. The window comes back when that happens. Remove Dictate from the list with the minus button, then click Turn On again.
 
 ## Build
 
@@ -70,10 +70,12 @@ To make the `.dmg`, run `./dmg.sh`. It always signs ad hoc, because a free certi
 
 ## Permissions
 
-macOS asks for two, and Dictate needs both:
+Dictate needs two, and its setup window opens whenever one is missing:
 
-- Accessibility, to notice the key and type the text. The icon is a crossed-out microphone until you turn Dictate on in System Settings > Privacy & Security > Accessibility.
-- Microphone, the first time you record. That first recording may come out empty.
+- Accessibility, to notice the key and type the text. The switch is in System Settings > Privacy & Security > Accessibility.
+- Microphone, to hear you. If you said no the first time, the window takes you to the setting.
+
+If you closed the window, click the crossed-out microphone in the menu bar and choose Finish Setup.
 
 Accessibility lets an app see every key press. Dictate looks at Right Option, and at whether some other key went down while you were holding it. It doesn't store or log any of them.
 
@@ -91,7 +93,7 @@ Click the icon for the menu. Its first line always says what's going on.
 | --- | --- |
 | Microphone | Ready |
 | Red microphone | Recording |
-| Crossed-out microphone | Accessibility is off, so the key doesn't work and text goes to the clipboard |
+| Crossed-out microphone | A permission is missing. Choose Finish Setup in the menu |
 | Arrow | Downloading a language |
 | Warning triangle | Something went wrong, and the first line of the menu says what |
 
@@ -137,13 +139,15 @@ It has to be a modifier key. For anything other than an Option key, also change 
 cargo test --release
 ```
 
-The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, that the bubble shows what was really typed, that single, double and long presses are told apart, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu or typing into other apps.
+The macOS `say` command speaks a sentence at three sample rates, and the tests check that most of it is typed before the end and that silence types nothing. They also check that no word is skipped or repeated when the recognizer changes its mind, that the bubble shows what was really typed, that single, double and long presses are told apart, and that a download with the wrong checksum is thrown away. They don't cover the key, the menu, the setup window or typing into other apps.
 
 ## How it works
 
 One thread watches the key and tells the main thread, which owns the menu bar icon and opens the microphone only while you record. The audio goes to a third thread, which resamples it to 16 kHz and feeds it to tinyasr's live mode.
 
 tinyasr reports its best guess at the current sentence about three times a second, and the newest words often change. `Typist` in `main.rs` types a word once it has come back the same twice and has two more after it, or once tinyasr marks the sentence as final. When a second look adds or drops a word, it finds its place again by lining up the words on both sides. Text goes out as keyboard events, so your clipboard is left alone unless typing isn't allowed.
+
+The setup window is in `src/setup.rs`. macOS doesn't tell an app when a permission is given, so it looks once a second while it's open.
 
 The bubble is in `src/bubble.rs`. It's a panel that can't become the active window, and its stop button is a second, tiny one on top, because macOS lets clicks through a whole window or not at all.
 
