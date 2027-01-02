@@ -74,7 +74,7 @@ open Dictate.app
 
 This was built against tinyasr commit `c2e03f2`. If a later version breaks the build, that's the one to go back to.
 
-`bundle.sh` signs the app with the first code signing certificate in your keychain. If you don't have one it signs ad hoc, which works, but macOS will forget the Accessibility permission every time you rebuild.
+`bundle.sh` signs the app with the first valid code signing certificate in your keychain. If you don't have one it signs ad hoc, which works, but macOS will forget the Accessibility permission every time you rebuild.
 
 To make the `.dmg`, run `./dmg.sh`. It signs with a certificate I made for releases, which is how macOS knows that an update is still the same app. You don't have that one, so use `SIGN=- ./dmg.sh` to sign ad hoc.
 
@@ -109,7 +109,7 @@ Click the icon for the menu. Its first line always says what's going on, and the
 
 A single press shorter than 0.3 seconds is ignored. If you press another key while holding Right Option to talk, dictation stops, so typing special characters still works. Anything already typed stays. In hands-free mode, special characters don't stop it.
 
-To start Dictate when you log in, turn on Open at Login in the menu.
+To start Dictate when you log in, turn on Open at Login in the menu. If macOS refuses, Dictate opens Login Items in System Settings, where you can add it with the plus button.
 
 ## Languages
 
@@ -141,6 +141,7 @@ It has to be a modifier key. For anything other than an Option key, also change 
 
 - The microphone stays crossed out with Accessibility on: turn Dictate off and on again in that list.
 - The icon doesn't turn red on a Logitech multi-device keyboard such as the K380: it may be in Windows mode. Hold fn+O for three seconds to switch to the Mac layout.
+- Open at Login is refused: macOS remembers an older copy of Dictate that ran from another folder. Add Dictate yourself in System Settings > General > Login Items.
 - A prompt about sending your voice to Apple comes from Apple's Dictation, not this app. You can turn its shortcut off in System Settings > Keyboard > Dictation.
 
 ## Test

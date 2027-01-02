@@ -652,7 +652,10 @@ impl App {
             "login" => {
                 let result = open_at_login(!opens_at_login());
                 self.login.set_checked(opens_at_login());
-                result.map_err(|e| format!("Couldn't change it: {e}"))?;
+                result.map_err(|e| {
+                    unsafe { SMAppService::openSystemSettingsLoginItems() }; // there it can be done by hand
+                    format!("macOS refused. Add or remove Dictate in Login Items ({e})")
+                })?;
             }
             code => if let Some(language) = languages::all().find(|l| l.code == code) {
                 if language.model.path().is_some() {
