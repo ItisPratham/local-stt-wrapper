@@ -32,7 +32,11 @@ pub fn support_dir() -> PathBuf {
 /// What comes with the app; the tinyasr folder when run with cargo.
 pub fn bundled(file: &str) -> PathBuf {
     let inside = std::env::current_exe().unwrap_or_default().with_file_name("../Resources").join(file);
-    if inside.exists() { inside } else { Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../tinyasr/models")).join(file) }
+    // cargo says where the code is when it runs it; built in with env!, the path would name whoever built the app
+    match std::env::var_os("CARGO_MANIFEST_DIR") {
+        Some(code) if !inside.exists() => Path::new(&code).join("../tinyasr/models").join(file),
+        _ => inside,
+    }
 }
 
 impl Model {

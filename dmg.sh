@@ -11,6 +11,7 @@ mkdir -p $stage
 # leaves your home folder's name out of the program
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 SIGN=- ./bundle.sh $stage/Dictate.app
+if grep -rqF "$HOME" $stage; then echo "$HOME is still in the app" >&2; exit 1; fi
 ln -s /Applications $stage/Applications
 
 # the licenses of everything inside ask to come along
