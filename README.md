@@ -26,8 +26,18 @@ The app is about 40 MB, almost all of it the speech model, and uses around 70 MB
 
 You need an Apple Silicon Mac on macOS 13 or later, though I've only run it on macOS 27.
 
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install --cask itispratham/tap/dictate
+```
+
+Then open Dictate and give it the two [permissions](#permissions) it asks for. `brew upgrade` gets you new versions. If Dictate is already in your Applications folder, quit it and add `--force`. I don't pay for an Apple developer account, so Apple hasn't checked the app, and macOS would normally refuse to open it. The Homebrew install removes the mark that makes macOS check.
+
+Without Homebrew:
+
 1. Download the `.dmg` from the [latest release](https://github.com/ItisPratham/local-stt-wrapper/releases/latest), open it, and drag Dictate into Applications.
-2. Open Dictate. macOS will refuse, because I don't pay for an Apple developer account and so Apple hasn't checked the app. Close the message.
+2. Open Dictate. macOS will refuse, because Apple hasn't checked the app. Close the message.
 3. Within an hour, go to System Settings > Privacy & Security, scroll down to Security, click Open Anyway and enter your password. Each new version needs this once.
 4. A small window opens for the two [permissions](#permissions) Dictate needs. Click Turn On and Allow there. Each gets a green tick once macOS says yes.
 
@@ -37,7 +47,7 @@ If you'd rather use Terminal, this command replaces steps 2 and 3. It removes th
 xattr -dr com.apple.quarantine /Applications/Dictate.app
 ```
 
-Updating also makes macOS forget the Accessibility permission, even though the switch still looks on. The window comes back when that happens. Remove Dictate from the list with the minus button, then click Turn On again.
+Updates keep the permissions, except the one from 0.5.0 or older. After that one macOS forgets Accessibility, even though the switch still looks on. Remove Dictate from the list with the minus button, then click Turn On in the window.
 
 ## Build
 
@@ -66,7 +76,7 @@ This was built against tinyasr commit `c2e03f2`. If a later version breaks the b
 
 `bundle.sh` signs the app with the first code signing certificate in your keychain. If you don't have one it signs ad hoc, which works, but macOS will forget the Accessibility permission every time you rebuild.
 
-To make the `.dmg`, run `./dmg.sh`. It always signs ad hoc, because a free certificate would put your Apple ID in every copy and macOS would still block the app.
+To make the `.dmg`, run `./dmg.sh`. It signs with a certificate I made for releases, which is how macOS knows that an update is still the same app. You don't have that one, so use `SIGN=- ./dmg.sh` to sign ad hoc.
 
 ## Permissions
 

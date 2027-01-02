@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds Dictate-<version>.dmg, for other people to install. No paid developer account needed: the app is signed ad hoc.
-# A free certificate wouldn't get it past Gatekeeper either, and would put your Apple ID in every copy.
+# Builds Dictate-<version>.dmg, for other people to install. No paid developer account needed.
+# Releases are signed with a self-made certificate, "Dictate". Gatekeeper doesn't care for it, but macOS knows an update
+# by it and keeps the permissions. It has to be this very one, hence the checksum. Without it: SIGN=- ./dmg.sh
 set -e
 cd "$(dirname "$0")"
 dmg=Dictate-$(plutil -extract CFBundleShortVersionString raw Info.plist).dmg
@@ -10,7 +11,7 @@ mkdir -p $stage
 
 # leaves your home folder's name out of the program
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
-SIGN=- ./bundle.sh $stage/Dictate.app
+SIGN=${SIGN:-2D930B11830EB68C27F906CBA23BA9399176013C} ./bundle.sh $stage/Dictate.app
 if grep -rqF "$HOME" $stage; then echo "$HOME is still in the app" >&2; exit 1; fi
 ln -s /Applications $stage/Applications
 
@@ -26,4 +27,5 @@ ln -s /Applications $stage/Applications
 } > $stage/Licenses.txt
 
 hdiutil create -quiet -volname Dictate -srcfolder $stage -format ULMO "$dmg"
+rm -rf $stage # or Spotlight lists a second Dictate
 echo "$dmg"
