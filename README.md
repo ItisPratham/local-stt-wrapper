@@ -1,6 +1,22 @@
+<div align="center">
+
+<img src="docs/icon.png" width="128" alt="">
+
 # Dictate
 
-Dictation for macOS that lives in the menu bar. Hold Right Option and talk, and the text is typed wherever your cursor is while you're still speaking. A small bubble at the bottom of the screen shows what it hears.
+**Hold a key and talk. The words land wherever your cursor is.**
+
+[![Release](https://img.shields.io/github/v/release/ItisPratham/local-stt-wrapper?color=5a5ef0)](https://github.com/ItisPratham/local-stt-wrapper/releases/latest) ![macOS 13 or later, Apple Silicon](https://img.shields.io/badge/macOS_13+-Apple_Silicon-5a5ef0?logo=apple) ![Speech recognition runs on your Mac](https://img.shields.io/badge/runs-on_your_Mac-5a5ef0) [![MIT License](https://img.shields.io/badge/license-MIT-5a5ef0)](LICENSE)
+
+[Download](https://github.com/ItisPratham/local-stt-wrapper/releases/latest) · [Install](#install) · [Use](#use) · [Languages](#languages) · [How it works](#how-it-works)
+
+<img src="docs/demo.gif" width="800" alt="Holding Right Option types a chat message while it is being spoken. Then two quick presses start hands-free dictation into a note, until one more press stops it. A bubble at the bottom of the screen shows the typed words in white and the guesses in grey.">
+
+<sub>The words, their timing and the bubble come from the app. The speaker is a Mac voice, and the windows are drawn.</sub>
+
+</div>
+
+Dictate is a small macOS menu bar app. Hold Right Option and talk, and it types while you're still speaking. A bubble at the bottom of the screen shows what it hears.
 
 Speech recognition runs on your Mac with [tinyasr](https://github.com/dkaraush/tinyasr), so your audio never leaves the machine. English, Russian and Ukrainian come with the app, and you can add 70 more languages from its menu. Those downloads are the only time Dictate goes online.
 
@@ -14,6 +30,12 @@ You need an Apple Silicon Mac on macOS 13 or later, though I've only run it on m
 2. Open Dictate. macOS will refuse, because I don't pay for an Apple developer account and so Apple hasn't checked the app. Close the message.
 3. Within an hour, go to System Settings > Privacy & Security, scroll down to Security, click Open Anyway and enter your password. Each new version needs this once.
 4. Give it the two [permissions](#permissions) it asks for.
+
+If you'd rather use Terminal, this command replaces steps 2 and 3. It removes the mark macOS puts on downloads, so macOS no longer checks this app before opening it:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Dictate.app
+```
 
 Updating also makes macOS forget the Accessibility permission. Remove Dictate from that list with the minus button, open the new version and turn it on again.
 
