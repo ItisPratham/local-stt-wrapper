@@ -97,7 +97,7 @@ For long dictation, press Right Option twice quickly and let go. Dictate keeps l
 
 While you talk, the bubble shows the newest words. Grey words are guesses that can still change, and the rest are typed, so you can see a misheard word coming. It shows up on the screen you're typing on and goes away when the last words are typed. It never takes the keyboard from the app you're in, and clicks go through it, except on the stop button it has in hands-free mode. Turn off Show Bubble in the menu if you don't want it, for example while sharing your screen.
 
-Click the icon for the menu. Its first line always says what's going on.
+Click the icon for the menu. Its first line always says what's going on, and the version you have is near the bottom.
 
 | Icon | Meaning |
 | --- | --- |

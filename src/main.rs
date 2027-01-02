@@ -495,6 +495,8 @@ impl App {
             &PredefinedMenuItem::separator(),
             &show_bubble,
             &login,
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id("version", concat!("Version ", env!("CARGO_PKG_VERSION")), false, None),
             &PredefinedMenuItem::quit(Some("Quit Dictate")),
         ]).expect("menu");
         let tray = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).build().expect("menu bar icon");
@@ -775,6 +777,11 @@ mod tests {
         // a sentence becomes final while the next one has begun
         assert_eq!(typed(&["One two. Three four five", "One two. Three four five six", "=One two.", "Three four five six", "=Three four five six."]),
             ["", "One two. Three four", "", "", " five six."]);
+    }
+
+    #[test]
+    fn the_menu_and_macos_name_the_same_version() {
+        assert!(include_str!("../Info.plist").contains(concat!("<string>", env!("CARGO_PKG_VERSION"), "</string>")));
     }
 
     #[test]
